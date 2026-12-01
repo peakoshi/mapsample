@@ -209,7 +209,8 @@ fn refresh(
         !target.dead && alive.contains(&target.tid) && !sys::has_exited(target.raw)
     });
     for (tid, handle) in threads {
-        if tid == own || targets.iter().any(|t| t.tid == tid) {
+        // GetThreadId can return zero on failure. Only suspend threads identified as peers.
+        if tid == 0 || tid == own || targets.iter().any(|t| t.tid == tid) {
             continue;
         }
         let raw = sys::raw(&handle);
@@ -406,8 +407,11 @@ pub(crate) fn run(config: &Config, shared: &Shared) -> Profile {
             placer.pass(stats.passes, &mut targets);
         }
         for target in targets.iter_mut().filter(|_| inside && sampling) {
+            let Some(handle) = target.handle.as_ref() else {
+                continue;
+            };
             let before = Instant::now();
-            let outcome = capture.take(target.raw, &mut target.stack);
+            let outcome = capture.take(handle, &mut target.stack);
             let after = Instant::now();
             match outcome {
                 Outcome::Gone => {
@@ -475,6 +479,7 @@ pub(crate) fn run(config: &Config, shared: &Shared) -> Profile {
         (None, None) => None,
     };
     drop(targets);
+    apc::reap();
     merge_modules(&mut known, &modules());
     profile.set_modules(known);
     profile

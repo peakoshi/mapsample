@@ -11,9 +11,10 @@
 
 use std::collections::HashMap;
 use std::mem::zeroed;
+use std::os::windows::io::OwnedHandle;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext,
 };
@@ -55,7 +56,7 @@ pub(super) struct Capture {
     rsp: u64,
     /// The thread's cycle counter, if read.
     pub(super) cycles: Option<u64>,
-    /// The stack was deeper than [`STACK_COPY_BYTES`].
+    /// The stack copy was partial or exceeded [`STACK_COPY_BYTES`].
     pub(super) truncated: bool,
 }
 
@@ -77,13 +78,13 @@ pub(super) enum Outcome {
 }
 
 /// Resumes the thread when dropped, so no path out of [`Capture::take`] leaves it paused.
-struct Paused(HANDLE);
+struct Paused<'a>(&'a OwnedHandle);
 
-impl Drop for Paused {
+impl Drop for Paused<'_> {
     fn drop(&mut self) {
         // SAFETY: the handle has THREAD_SUSPEND_RESUME and this guard exists only after a
         // successful SuspendThread on it; this is the matching resume.
-        unsafe { ResumeThread(self.0) };
+        unsafe { ResumeThread(sys::raw(self.0)) };
     }
 }
 
@@ -106,20 +107,21 @@ impl Capture {
     /// Between `SuspendThread` and `ResumeThread` this allocates nothing, takes no lock and
     /// has no panicking operation (only checked arithmetic and fault-safe system calls). If a
     /// panic happened anyway, the guard would still resume the thread.
-    pub(super) fn take(&mut self, handle: HANDLE, stack: &mut StackInfo) -> Outcome {
+    pub(super) fn take(&mut self, handle: &OwnedHandle, stack: &mut StackInfo) -> Outcome {
+        let raw = sys::raw(handle);
         self.len = 0;
         self.rsp = 0;
         self.cycles = None;
         self.truncated = false;
         // SAFETY: `handle` is an open thread handle with THREAD_SUSPEND_RESUME; `u32::MAX`
         // means the call failed and nothing was suspended.
-        if unsafe { SuspendThread(handle) } == u32::MAX {
+        if unsafe { SuspendThread(raw) } == u32::MAX {
             return Outcome::Gone;
         }
         let _paused = Paused(handle);
         let mut cycles = 0_u64;
         // SAFETY: the handle has THREAD_QUERY_LIMITED_INFORMATION; `cycles` is writable.
-        if unsafe { QueryThreadCycleTime(handle, &raw mut cycles) } != 0 {
+        if unsafe { QueryThreadCycleTime(raw, &raw mut cycles) } != 0 {
             self.cycles = Some(cycles);
         }
         self.context.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
@@ -127,7 +129,7 @@ impl Capture {
         // actually stopped, so the stack copy below sees a still stack.
         // SAFETY: the handle has THREAD_GET_CONTEXT; the context is writable and 16-byte
         // aligned (`AlignedContext`, boxed with its alignment).
-        if unsafe { GetThreadContext(handle, &raw mut self.context.0) } == 0 {
+        if unsafe { GetThreadContext(raw, &raw mut self.context.0) } == 0 {
             return Outcome::NoContext;
         }
         let rsp = self.context.0.Rsp;
@@ -153,6 +155,7 @@ impl Capture {
         // SAFETY: `stack` holds STACK_COPY_BYTES writable bytes and `len` is at most that; the
         // source is this paused thread's stack, read by the kernel (a bad page fails cleanly).
         let read = unsafe { sys::read_into(rsp, self.stack.as_mut_ptr(), len) };
+        self.truncated |= read < len;
         self.len = read & !7;
         Outcome::Captured
     }

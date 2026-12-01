@@ -415,7 +415,8 @@ impl Placement {
 /// Parse a `GetSystemCpuSetInformation` buffer: `SYSTEM_CPU_SET_INFORMATION` entries with
 /// `Size` (u32) at 0, `Type` (u32) at 4 (0 is a CPU set), `Group` (u16) at 12,
 /// `LogicalProcessorIndex` at 14, `CoreIndex` at 15 and `EfficiencyClass` at 18. Other entry
-/// types are skipped; a truncated or undersized entry ends the walk.
+/// types and out-of-range logical processor indexes are skipped. A truncated or
+/// undersized entry ends the walk.
 #[must_use]
 pub fn parse_cpu_sets(bytes: &[u8]) -> Vec<Cpu> {
     let u32_at = |entry: &[u8], at: usize| {
@@ -443,7 +444,8 @@ pub fn parse_cpu_sets(bytes: &[u8]) -> Vec<Cpu> {
             entry.get(14),
             entry.get(15),
             entry.get(18),
-        ) {
+        ) && logical < 64
+        {
             cpus.push(Cpu {
                 index: u32::from(group) * 64 + u32::from(logical),
                 core: (u32::from(group) << 8) | u32::from(core),
@@ -486,6 +488,35 @@ mod tests {
 
     fn reading(thread: usize, cpu: u32, tsc: u64) -> Reading {
         Reading { thread, cpu, tsc }
+    }
+
+    #[test]
+    fn cpu_sets_skip_out_of_group_indexes_without_aliasing_the_next_group() {
+        let row = |group: u16, logical, core, class| {
+            let mut bytes = [0_u8; 32];
+            bytes[..4].copy_from_slice(&32_u32.to_le_bytes());
+            bytes[12..14].copy_from_slice(&group.to_le_bytes());
+            bytes[14] = logical;
+            bytes[15] = core;
+            bytes[18] = class;
+            bytes
+        };
+        let bytes = [row(2, 64, 3, 1), row(3, 0, 2, 0), row(u16::MAX, 63, 8, 9)].concat();
+        assert_eq!(
+            parse_cpu_sets(&bytes),
+            [
+                Cpu {
+                    index: 3 * 64,
+                    core: (3 << 8) | 2,
+                    class: 0
+                },
+                Cpu {
+                    index: u32::from(u16::MAX) * 64 + 63,
+                    core: (u32::from(u16::MAX) << 8) | 8,
+                    class: 9
+                },
+            ]
+        );
     }
 
     #[test]

@@ -53,24 +53,30 @@ impl Ring {
     /// than the ring covers is dropped; one for a second between held slices is kept in order.
     pub fn add(&mut self, second: u64, thread: &str, on_cpu: bool, leaf_pc: u64, frames: &[u64]) {
         let newest = self.newest();
-        if newest.is_some_and(|newest| second.saturating_add(self.capacity) <= newest) {
+        if newest.is_some_and(|newest| newest.saturating_sub(second) >= self.capacity) {
             return;
         }
-        let at = match self.slices.binary_search_by_key(&second, |(s, _)| *s) {
-            Ok(at) => at,
-            Err(at) => {
-                self.slices.insert(at, (second, Profile::default()));
-                at
-            }
-        };
-        if newest.is_none_or(|newest| second > newest) {
-            while self.slices.front().is_some_and(|(old, _)| {
-                *old < second && old.saturating_add(self.capacity) <= second
-            }) {
+        let at = if newest.is_none_or(|newest| second > newest) {
+            while self
+                .slices
+                .front()
+                .is_some_and(|(old, _)| second - old >= self.capacity)
+            {
                 self.slices.pop_front();
             }
-        }
-        let at = at.min(self.slices.len().saturating_sub(1));
+            self.slices.push_back((second, Profile::default()));
+            self.slices.len() - 1
+        } else if newest == Some(second) {
+            self.slices.len() - 1
+        } else {
+            match self.slices.binary_search_by_key(&second, |(s, _)| *s) {
+                Ok(at) => at,
+                Err(at) => {
+                    self.slices.insert(at, (second, Profile::default()));
+                    at
+                }
+            }
+        };
         if let Some((_, slice)) = self.slices.get_mut(at) {
             let id = slice.thread_id(thread);
             slice.add(id, on_cpu, leaf_pc, frames, 1);
@@ -99,9 +105,9 @@ impl Ring {
     #[must_use]
     pub fn recent(&self, now: u64, seconds: f64, spec: &str, hz: u32) -> Profile {
         let back = if seconds.is_finite() && seconds > 0.0 {
-            // Clamped to the capacity before the cast, so it fits.
+            // The cast saturates. Apply the capacity in integer seconds to avoid rounding it.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let whole = seconds.ceil().min(self.capacity as f64) as u64;
+            let whole = seconds.ceil() as u64;
             whole.min(self.capacity - 1)
         } else {
             0
@@ -184,6 +190,18 @@ mod tests {
     }
 
     #[test]
+    fn last_second_retains_in_window_samples_and_accepts_repeats() {
+        let mut ring = Ring::new(3);
+        for second in [u64::MAX - 3, u64::MAX - 2, u64::MAX, u64::MAX - 1, u64::MAX] {
+            ring.add(second, "worker", true, second, &[second]);
+        }
+        ring.add(u64::MAX - 3, "late", true, 0, &[0]);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.window(u64::MAX, "x", 1).total(), 2);
+        assert_eq!(ring.recent(u64::MAX, f64::MAX, "x", 1).total(), 4);
+    }
+
+    #[test]
     fn threads_are_kept_apart_by_name() {
         let mut ring = Ring::new(4);
         ring.add(0, "a", true, 1, &[1]);
@@ -209,6 +227,15 @@ mod tests {
         assert_eq!(total(f64::NAN), 1);
         assert_eq!(total(-3.0), 1);
         assert_eq!(total(f64::INFINITY), 1);
+    }
+
+    #[test]
+    fn recent_preserves_large_integer_capacity() {
+        let mut ring = Ring::new((1 << 54) + 2);
+        let now = ring.capacity() - 1;
+        ring.add(0, "worker", true, 0, &[0]);
+        ring.add(now, "worker", true, 1, &[1]);
+        assert_eq!(ring.recent(now, f64::MAX, "x", 1).total(), 2);
     }
 
     #[test]

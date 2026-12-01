@@ -51,20 +51,23 @@ pub(super) fn has_exited(handle: HANDLE) -> bool {
 /// # Safety
 /// `dst` must be valid for writes of `len` bytes.
 pub(super) unsafe fn read_into(address: u64, dst: *mut u8, len: usize) -> usize {
+    let Ok(address) = usize::try_from(address) else {
+        return 0;
+    };
     let mut read = 0_usize;
     // SAFETY: the caller guarantees `dst` holds `len` writable bytes; the source is only
     // read by the kernel, which checks it; the current-process pseudo-handle is always valid.
-    let ok = unsafe {
+    unsafe {
         ReadProcessMemory(
             GetCurrentProcess(),
-            address as *const c_void,
+            std::ptr::without_provenance::<c_void>(address),
             dst.cast::<c_void>(),
             len,
             &raw mut read,
         )
     };
-    // A partial copy fails with ERROR_PARTIAL_COPY but still reports what it read.
-    if ok == 0 { read.min(len) } else { len }
+    // An unsuccessful partial copy can still report how many bytes were read.
+    read.min(len)
 }
 
 /// Eight bytes of this process at `address`, if readable. Fault-safe (see [`read_into`]).

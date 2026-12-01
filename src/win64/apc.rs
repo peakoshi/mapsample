@@ -7,8 +7,8 @@
 //! slot of that table is never handed out again while an APC aimed at it may still run.
 //!
 //! The invariant, per slot: at most one APC is outstanding (queued and not yet delivered), and
-//! only that APC writes the slot's `tsc` and `word`. A slot becomes free again when its APC
-//! delivered (`word` carries the queued sequence number), or when the thread it was queued to
+//! only that APC writes the slot's reading. A slot becomes free again when its APC delivered
+//! (the delivered sequence equals the queued one), or when the thread it was queued to
 //! has exited (an exited thread runs no APC). Until then the slot is quarantined: it keeps the
 //! thread handle so a later sampler can see the exit, and no sampler leases it.
 //!
@@ -25,7 +25,7 @@ use std::ffi::c_void;
 use std::os::windows::io::{IntoRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HMODULE, PAPCFUNC};
@@ -46,16 +46,17 @@ use crate::{Config, PlacedThread, Placement, Reading, parse_cpu_sets};
 
 /// Placement slots: at most this many threads are read at once (fits the 8-bit slot field).
 pub(super) const SLOTS: usize = 128;
-/// Sequence numbers are 48 bits: `seq << 16 | processor` fills a `u64`. At 128 slots and
+/// Sequence numbers use 48 bits of the APC context. At 128 slots and
 /// 200 readings a second each they last for centuries.
 const SEQ_MASK: u64 = (1 << 48) - 1;
 /// How long a stopping sampler waits for readings still in flight.
 const DRAIN: Duration = Duration::from_millis(25);
 
 struct Slot {
-    /// `seq << 16 | processor`, written last by the APC (release).
-    word: AtomicU64,
-    /// The time stamp counter, written by the APC before `word`.
+    /// The sequence number written last by the APC (release).
+    delivered: AtomicU64,
+    /// The processor and time stamp counter published by the delivered sequence.
+    processor: AtomicU32,
     tsc: AtomicU64,
     /// The sequence number of the last APC queued to this slot (0: none yet).
     queued: AtomicU64,
@@ -67,7 +68,8 @@ struct Slot {
 
 static TABLE: [Slot; SLOTS] = [const {
     Slot {
-        word: AtomicU64::new(0),
+        delivered: AtomicU64::new(0),
+        processor: AtomicU32::new(0),
         tsc: AtomicU64::new(0),
         queued: AtomicU64::new(0),
         leased: AtomicBool::new(false),
@@ -93,7 +95,7 @@ fn slot(index: usize) -> Option<&'static Slot> {
 /// Whether the slot's last APC delivered (or none was queued).
 fn delivered(slot: &Slot) -> bool {
     let queued = slot.queued.load(Ordering::Acquire);
-    queued == 0 || slot.word.load(Ordering::Acquire) >> 16 == queued
+    queued == 0 || slot.delivered.load(Ordering::Acquire) == queued
 }
 
 /// Close the quarantine handle, if any.
@@ -115,6 +117,15 @@ fn settle(slot: &Slot) -> bool {
         return true;
     }
     false
+}
+
+/// Reclaim settled quarantine handles, even when no more slots are being leased.
+pub(super) fn reap() {
+    for slot in &TABLE {
+        if !slot.leased.load(Ordering::Acquire) && !slot.thread.load(Ordering::Acquire).is_null() {
+            settle(slot);
+        }
+    }
 }
 
 /// Lease a slot no APC can still write. Only the running sampler leases (there is one).
@@ -155,15 +166,15 @@ fn take(index: usize, seen: &mut u64) -> Option<(u32, u64)> {
     if queued == 0 || queued == *seen {
         return None;
     }
-    let word = slot.word.load(Ordering::Acquire);
-    if word >> 16 != queued {
+    if slot.delivered.load(Ordering::Acquire) != queued {
         return None;
     }
-    // The APC stored `tsc` before its release store of `word`, and no other writer exists
-    // until the next APC is queued (after this read).
+    // The APC published both reading fields before its release store of the sequence.
+    // No other writer exists until the next APC is queued after these loads.
+    let processor = slot.processor.load(Ordering::Relaxed);
     let tsc = slot.tsc.load(Ordering::Relaxed);
     *seen = queued;
-    Some((u32::try_from(word & 0xffff).unwrap_or(u32::MAX), tsc))
+    Some((processor, tsc))
 }
 
 fn read_tsc() -> u64 {
@@ -172,7 +183,7 @@ fn read_tsc() -> u64 {
 }
 
 /// The APC. It runs on the watched thread wherever that thread was, so it reads the
-/// processor number and the counter and stores two atomics of a static slot: no lock, no
+/// processor number and the counter and stores them in a static slot: no lock, no
 /// allocation, no panic, no reference to anything a sampler owns.
 extern "system" fn report_processor(data: usize) {
     let Some(slot) = slot(data & 0xff) else {
@@ -186,10 +197,10 @@ extern "system" fn report_processor(data: usize) {
     };
     // SAFETY: `number` is a writable PROCESSOR_NUMBER.
     unsafe { GetCurrentProcessorNumberEx(&raw mut number) };
-    let processor = u64::from(number.Group) * 64 + u64::from(number.Number);
+    let processor = u32::from(number.Group) * 64 + u32::from(number.Number);
+    slot.processor.store(processor, Ordering::Relaxed);
     slot.tsc.store(read_tsc(), Ordering::Relaxed);
-    slot.word
-        .store((seq << 16) | (processor & 0xffff), Ordering::Release);
+    slot.delivered.store(seq, Ordering::Release);
 }
 
 /// Pin the module holding the APC routine and the slot table for the life of the process,
@@ -333,6 +344,7 @@ impl Placer {
     /// Lease slots for targets without one; a target read for the first time gets its own
     /// entry in the placement's thread list.
     pub(super) fn assign(&mut self, targets: &mut [Target]) {
+        reap();
         for target in targets.iter_mut().filter(|target| target.slot.is_none()) {
             let Some(index) = lease() else {
                 break;
@@ -536,8 +548,9 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         worker.join().unwrap();
-        // Exited: the APC can never run, so the slot settles and the handle is closed.
-        assert!(settle(slot));
+        // The exit can be reaped without another lease.
+        reap();
+        assert_eq!(slot.queued.load(Ordering::Acquire), 0);
         assert!(quarantined_handle(index).is_none());
         for other in leased {
             release(other, current_thread());

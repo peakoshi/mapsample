@@ -36,7 +36,7 @@ pub struct Stats {
     pub samples: u64,
     /// Threads paused whose registers could not be read (the sample was dropped).
     pub failed: u64,
-    /// Samples whose stack was deeper than the copy and was cut short.
+    /// Samples whose stack copy hit the size limit or could only be read in part.
     pub truncated: u64,
     /// Time the sampler ran.
     pub wall: Duration,
@@ -115,7 +115,7 @@ fn is_device_name(name: &str) -> bool {
 
 /// Check that `name` is a plain file name: one normal path component of at most
 /// [`MAX_DUMP_NAME`] bytes, with no separator, drive, parent or current directory, control
-/// character or device name, so that `<name>.folded` lands inside the directory it is joined
+/// character, Windows-reserved punctuation or device name, so that `<name>.folded` lands inside the directory it is joined
 /// to. The message says what is wrong.
 pub(crate) fn check_plain_name(name: &str) -> Result<(), String> {
     let mut components = Path::new(name).components();
@@ -127,9 +127,9 @@ pub(crate) fn check_plain_name(name: &str) -> Result<(), String> {
         && name.len() <= MAX_DUMP_NAME
         && name != "."
         && name != ".."
-        && !name
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
+        && !name.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+        })
         && !is_device_name(name);
     if plain {
         Ok(())
@@ -709,6 +709,12 @@ mod tests {
             "C:\\name",
             "\\\\server\\share",
             "nul\0",
+            "bad?name",
+            "bad*name",
+            "bad<name",
+            "bad>name",
+            "bad|name",
+            "bad\"name",
             "CON",
             "con.txt",
             "Com1",

@@ -5,7 +5,7 @@
 //! inside a code section, names the frame. No PDB, no debug help library and no network are
 //! involved, so this works on any host.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::Error;
@@ -30,12 +30,7 @@ impl SymbolMap {
         let floor = if self.code.is_empty() {
             0
         } else {
-            let after = self.code.partition_point(|&(start, _)| start <= rva);
-            let &(start, end) = self.code.get(after.checked_sub(1)?)?;
-            if rva >= end {
-                return None;
-            }
-            start
+            containing_range(&self.code, rva)?.0
         };
         let after = self.symbols.partition_point(|(start, _)| *start <= rva);
         let (start, name) = self.symbols.get(after.checked_sub(1)?)?;
@@ -77,86 +72,117 @@ fn section_offset(token: &str) -> Option<(u16, u64)> {
     ))
 }
 
+fn containing_range(ranges: &[(u64, u64)], address: u64) -> Option<(u64, u64)> {
+    let after = ranges.partition_point(|&(start, _)| start <= address);
+    let &(start, end) = ranges.get(after.checked_sub(1)?)?;
+    (address < end).then_some((start, end))
+}
+
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut len = 0;
+    for at in 0..ranges.len() {
+        let (start, end) = ranges[at];
+        if len > 0 && start <= ranges[len - 1].1 {
+            ranges[len - 1].1 = ranges[len - 1].1.max(end);
+        } else {
+            ranges[len] = (start, end);
+            len += 1;
+        }
+    }
+    ranges.truncate(len);
+}
+
 /// Parse an MSVC link map.
 ///
-/// The map gives the preferred load address (`Preferred load address is 0000000140000000`),
-/// a section table (`0001:00000000 0086c220H .text$mn CODE`) and symbol lines
-/// (`0001:00001000  name  0000000140001000 f  lib:object`). Symbols in sections the table
-/// marks `CODE` are kept, by RVA (`Rva+Base` minus the preferred address); without a section
-/// table, symbols of section 1 are kept. Other lines, and malformed ones, are skipped.
+/// The map gives the preferred load address, the section table, and symbol addresses.
+/// Symbols inside a `CODE` group are kept by RVA (`Rva+Base` minus the preferred address).
+/// Without a section table, symbols of section 1 are kept. Malformed rows are skipped.
+/// Conflicting load addresses or conflicting bases within a code section are errors.
 pub fn parse_map(text: &str) -> Result<SymbolMap, Error> {
     let mut preferred = None;
-    // Section number to (offset, length) of its CODE groups.
+    // Section number to its CODE ranges in section-relative offsets.
     let mut code_groups: HashMap<u16, Vec<(u64, u64)>> = HashMap::new();
     let mut table_seen = false;
-    let mut raw: Vec<(u16, u64, u64, String)> = Vec::new();
-    for line in text.lines() {
+    let mut raw = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Preferred load address is ") {
-            preferred = u64::from_str_radix(rest.trim(), 16).ok();
-            continue;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        let Some((section, offset)) = tokens.first().and_then(|t| section_offset(t)) else {
-            continue;
-        };
-        // A section table line: `ssss:oooooooo LLLLLLLLH name class`.
-        if let Some(length) = tokens
-            .get(1)
-            .and_then(|t| t.strip_suffix('H'))
-            .filter(|t| is_hex(t, 8))
-            .and_then(|t| u64::from_str_radix(t, 16).ok())
-        {
-            table_seen = true;
-            if tokens.get(3).is_some_and(|class| *class == "CODE") {
-                code_groups
-                    .entry(section)
-                    .or_default()
-                    .push((offset, length));
+            if let Ok(address) = u64::from_str_radix(rest.trim(), 16) {
+                if preferred.is_some_and(|previous| previous != address) {
+                    return Err(Error::InvalidMap(
+                        "conflicting preferred load addresses".to_owned(),
+                    ));
+                }
+                preferred = Some(address);
             }
             continue;
         }
-        // A symbol line: the first 16-digit hex token after the name is `Rva+Base`. The name
-        // has no spaces in practice; join anyway.
-        let Some(at) = tokens
-            .iter()
-            .skip(2)
-            .position(|token| is_hex(token, 16))
-            .map(|at| at + 2)
-        else {
-            continue;
-        };
-        let (Some(address), Some(name)) = (
-            tokens.get(at).and_then(|t| u64::from_str_radix(t, 16).ok()),
-            tokens.get(1..at).map(|parts| parts.join(" ")),
+        let mut tokens = trimmed.split_whitespace();
+        let (Some((section, offset)), Some(name), Some(address_or_group)) = (
+            tokens.next().and_then(section_offset),
+            tokens.next(),
+            tokens.next(),
         ) else {
             continue;
         };
-        raw.push((section, offset, address, name));
+        if section == 0 {
+            continue;
+        }
+        // A section row has a length, a name, and a class.
+        if let Some(length) = name
+            .strip_suffix(['H', 'h'])
+            .filter(|length| is_hex(length, 8))
+            .and_then(|length| u64::from_str_radix(length, 16).ok())
+        {
+            let Some(class) = tokens.next() else { continue };
+            table_seen = true;
+            if class == "CODE" && length > 0 {
+                code_groups
+                    .entry(section)
+                    .or_default()
+                    .push((offset, offset + length));
+            }
+        } else if is_hex(address_or_group, 16)
+            && !name.chars().any(char::is_control)
+            && let Ok(address) = u64::from_str_radix(address_or_group, 16)
+        {
+            raw.push((section, offset, address, name));
+        }
     }
     let preferred = preferred
         .ok_or_else(|| Error::InvalidMap("no \"Preferred load address\" line".to_owned()))?;
-    let is_code = |section: u16| {
-        if table_seen {
-            code_groups.contains_key(&section)
-        } else {
-            section == 1
-        }
-    };
-    let mut symbols: Vec<(u64, String)> = Vec::new();
-    // Section number to its RVA, from the first symbol in it.
-    let mut section_rva: HashMap<u16, u64> = HashMap::new();
+    for groups in code_groups.values_mut() {
+        merge_ranges(groups);
+    }
+    let mut symbols = Vec::new();
+    let mut section_rva = HashMap::new();
     for (section, offset, address, name) in raw {
-        if !is_code(section) {
-            continue;
-        }
         let Some(rva) = address.checked_sub(preferred) else {
             continue;
         };
-        if let Some(base) = rva.checked_sub(offset) {
-            section_rva.entry(section).or_insert(base);
+        let Some(base) = rva.checked_sub(offset) else {
+            continue;
+        };
+        if table_seen {
+            let Some((_, end)) = code_groups
+                .get(&section)
+                .and_then(|groups| containing_range(groups, offset))
+            else {
+                continue;
+            };
+            if base.checked_add(end).is_none() {
+                continue;
+            }
+        } else if section != 1 {
+            continue;
         }
-        symbols.push((rva, name));
+        if *section_rva.entry(section).or_insert(base) != base {
+            return Err(Error::InvalidMap(format!(
+                "conflicting bases for section {section:04x}"
+            )));
+        }
+        symbols.push((rva, name.to_owned()));
     }
     if symbols.is_empty() {
         return Err(Error::InvalidMap(
@@ -166,32 +192,19 @@ pub fn parse_map(text: &str) -> Result<SymbolMap, Error> {
     // Stable: of several names at one address, the first in the map wins.
     symbols.sort_by_key(|(rva, _)| *rva);
     symbols.dedup_by_key(|(rva, _)| *rva);
-    let mut code: Vec<(u64, u64)> = Vec::new();
+    let mut code = Vec::new();
     for (section, groups) in &code_groups {
         let Some(&base) = section_rva.get(section) else {
             continue;
         };
-        for &(offset, length) in groups {
-            if let Some(start) = base.checked_add(offset)
-                && let Some(end) = start.checked_add(length)
-                && end > start
-            {
-                code.push((start, end));
+        for &(start, end) in groups {
+            if let Some(end) = base.checked_add(end) {
+                code.push((base + start, end));
             }
         }
     }
-    code.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(code.len());
-    for (start, end) in code {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    Ok(SymbolMap {
-        symbols,
-        code: merged,
-    })
+    merge_ranges(&mut code);
+    Ok(SymbolMap { symbols, code })
 }
 
 /// The readable form of a linker symbol: Rust names (legacy and v0) demangled without the
@@ -201,22 +214,37 @@ pub fn demangle(raw: &str) -> String {
     format!("{:#}", rustc_demangle::demangle(raw))
 }
 
-/// A folded-file frame as a function name, if it is in `module` and the map names it.
-fn name_frame(frame: &str, module: &str, map: &SymbolMap) -> Option<String> {
-    let (name, offset) = frame.rsplit_once("+0x")?;
-    if !name.eq_ignore_ascii_case(module) {
-        return None;
-    }
-    let rva = u64::from_str_radix(offset, 16).ok()?;
-    let (symbol, _) = map.lookup(rva)?;
-    Some(demangle(symbol).replace(';', ","))
+fn module_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
-/// One folded line: the frames (thread first) and the count.
-fn split_line(line: &str) -> Option<(Vec<&str>, u64)> {
-    let (stack, count) = line.trim_end().rsplit_once(' ')?;
-    let count = count.parse().ok()?;
-    Some((stack.split(';').collect(), count))
+/// The offset text of a folded frame whose module matches.
+fn module_offset<'a>(frame: &'a str, module: &str) -> Option<&'a str> {
+    let (path, offset) = frame.rsplit_once('+')?;
+    let name = module_basename(path);
+    if name.is_empty()
+        || !(name.eq_ignore_ascii_case(module)
+            || (!(name.is_ascii() && module.is_ascii())
+                && name
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(module.chars().flat_map(char::to_lowercase))))
+    {
+        return None;
+    }
+    offset
+        .strip_prefix("0x")
+        .or_else(|| offset.strip_prefix("0X"))
+}
+
+/// One folded line: the stack and its count.
+fn split_line(line: &str) -> Option<(&str, u64)> {
+    let (stack, count) = line.trim_end().rsplit_once(char::is_whitespace)?;
+    let stack = stack.trim_end();
+    if stack.split(';').any(|frame| frame.trim().is_empty()) {
+        return None;
+    }
+    Some((stack, count.parse().ok()?))
 }
 
 /// The result of [`symbolize`].
@@ -249,29 +277,30 @@ pub fn symbolize(folded: &str, map: &SymbolMap, module: &str, top: usize) -> Sym
     let mut merged: BTreeMap<String, u64> = BTreeMap::new();
     let mut threads: BTreeMap<String, Thread> = BTreeMap::new();
     let mut result = Symbolized::default();
+    let module = module_basename(module);
     for line in folded.lines().filter(|line| !line.trim().is_empty()) {
-        let Some((frames, count)) = split_line(line) else {
+        let Some((stack, count)) = split_line(line) else {
             result.skipped_lines += 1;
             continue;
         };
-        let Some((&thread, callers)) = frames.split_first() else {
-            result.skipped_lines += 1;
+        let mut frames = stack.split(';');
+        let Some(thread) = frames.next() else {
             continue;
         };
-        let mut names = Vec::with_capacity(callers.len());
-        for &frame in callers {
-            if frame
-                .rsplit_once("+0x")
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(module))
-            {
+        let mut names = Vec::new();
+        for frame in frames {
+            let offset = module_offset(frame, module);
+            if offset.is_some() {
                 result.in_module = result.in_module.saturating_add(count);
             }
-            match name_frame(frame, module, map) {
-                Some(name) => {
-                    result.named = result.named.saturating_add(count);
-                    names.push(name);
-                }
-                None => names.push(frame.to_owned()),
+            if let Some((name, _)) = offset
+                .and_then(|offset| u64::from_str_radix(offset, 16).ok())
+                .and_then(|rva| map.lookup(rva))
+            {
+                result.named = result.named.saturating_add(count);
+                names.push(demangle(name).replace(';', ","));
+            } else {
+                names.push(frame.to_owned());
             }
         }
         let mut key = thread.to_owned();
@@ -288,8 +317,9 @@ pub fn symbolize(folded: &str, map: &SymbolMap, module: &str, top: usize) -> Sym
             let own = entry.own.entry(leaf.clone()).or_default();
             *own = own.saturating_add(count);
         }
-        for (at, name) in names.iter().enumerate() {
-            if !names.iter().take(at).any(|earlier| earlier == name) {
+        let mut included = HashSet::new();
+        for name in &names {
+            if included.insert(name) {
                 let inclusive = entry.inclusive.entry(name.clone()).or_default();
                 *inclusive = inclusive.saturating_add(count);
             }
@@ -400,6 +430,70 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(map.code_ranges(), []);
         assert_eq!(map.lookup(0x9999), Some(("f1", 0x9999 - 0x1010)));
+    }
+
+    #[test]
+    fn truncated_section_rows_do_not_disable_the_section_one_fallback() {
+        let map = parse_map(
+            " Preferred load address is 0000000140000000\n\
+             0001:00000000 00001000H .text\n\
+             0001:00000000 first 0000000140001000 f app.obj\n",
+        )
+        .unwrap();
+        assert_eq!(map.lookup(0x1006), Some(("first", 6)));
+    }
+
+    #[test]
+    fn symbols_outside_their_code_groups_do_not_move_or_name_code() {
+        let map = parse_map(
+            " Preferred load address is 0000000140000000\n\
+             0001:00000000 00000010H .text CODE\n\
+             0001:00000010 00000010H .data DATA\n\
+             0001:00000020 00000010H .text$x CODE\n\
+             0001:0000001f bogus_base 000000014000901f f app.obj\n\
+             0001:00000000 first 0000000140001000 f app.obj\n\
+             0001:00000021 underflow 0000000140000001 f app.obj\n\
+             0001:00000020 second 0000000140001020 f app.obj\n\
+             0001:00000022 ghost 0000000140001022 f app.obj\n",
+        )
+        .unwrap();
+        assert_eq!(map.code_ranges(), &[(0x1000, 0x1010), (0x1020, 0x1030)]);
+        assert_eq!(map.lookup(0x1001), Some(("first", 1)));
+        assert_eq!(map.lookup(0x101f), None);
+        assert_eq!(map.lookup(0x1030), None);
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn overflowing_code_ranges_never_enable_unbounded_lookup() {
+        let text = " Preferred load address is 0000000000000000\n\
+                    0001:00000000 00000010H .text CODE\n\
+                    0001:00000000 first fffffffffffffff8 f app.obj\n";
+        assert!(matches!(parse_map(text), Err(Error::InvalidMap(_))));
+    }
+
+    #[test]
+    fn conflicting_bases_are_refused() {
+        let text = " Preferred load address is 0000000140000000\n\
+                    0001:00000000 00000100H .text CODE\n\
+                    0001:00000000 first 0000000140001000 f app.obj\n\
+                    0001:00000010 second 0000000140002010 f app.obj\n";
+        assert!(matches!(parse_map(text), Err(Error::InvalidMap(_))));
+        let text = format!("{text} Preferred load address is 0000000140000001\n");
+        assert!(matches!(parse_map(&text), Err(Error::InvalidMap(reason))
+            if reason.contains("load addresses")));
+    }
+
+    #[test]
+    fn windows_module_paths_and_case_match_on_any_host() {
+        let map = parse_map(MAP).unwrap();
+        let result = symbolize(
+            "t;D:\\BIN\\\u{00c9}ditor.DLL+0X1010 2\nt;\u{00e9}ditor.dll+0x1010 3\n",
+            &map,
+            "C:/build/\u{00e9}ditor.dll",
+            5,
+        );
+        assert_eq!(result.folded, "t;app::render::draw 5\n");
     }
 
     #[test]
