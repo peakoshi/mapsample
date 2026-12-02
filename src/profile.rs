@@ -339,19 +339,25 @@ impl Profile {
         if let Some(placement) = &self.placement {
             text.push_str(&placement.report());
         }
-        for (thread, name) in self.threads.iter().enumerate() {
-            self.thread_report(thread, name, &mut text);
+        let mut stacks_by_thread = vec![Vec::new(); self.threads.len()];
+        for stack in &self.stacks {
+            if let Some(stacks) = stacks_by_thread.get_mut(stack.thread) {
+                stacks.push(stack);
+            }
+        }
+        for (name, stacks) in self.threads.iter().zip(stacks_by_thread) {
+            self.thread_report(name, &stacks, &mut text);
         }
         text
     }
 
-    fn thread_report(&self, thread: usize, name: &str, text: &mut String) {
+    fn thread_report(&self, name: &str, stacks: &[&Stack], text: &mut String) {
         let mut on_cpu = 0_u64;
         let mut waiting = 0_u64;
         let mut leaf: HashMap<u64, u64> = HashMap::new();
         let mut inclusive: HashMap<u64, u64> = HashMap::new();
         let mut wait_leaf: HashMap<u64, u64> = HashMap::new();
-        for stack in self.stacks.iter().filter(|s| s.thread == thread) {
+        for stack in stacks {
             let count = stack.count;
             let bump = |map: &mut HashMap<u64, u64>, key: u64| {
                 let slot = map.entry(key).or_default();
@@ -511,6 +517,35 @@ mod tests {
         profile.add(worker, true, 0x1234_5678, &[0x1234_5678], 1);
         profile.add(worker, true, 0, &[], 1);
         profile
+    }
+
+    #[test]
+    fn grouped_report_matches_independent_thread_reports() {
+        for thread_count in 1..=8 {
+            let mut profile = Profile::new("grouped", 1_000);
+            let mut expected = String::new();
+            for id in 0..thread_count {
+                let name = format!("worker {id}");
+                let thread = profile.thread_id(&name);
+                let mut single = Profile::new("single", 1_000);
+                let only = single.thread_id(&name);
+                for phase in 0..id {
+                    let frames = [APP + phase, APP, APP + phase];
+                    let count = phase + 1;
+                    profile.add(thread, phase % 3 == 0, frames[0], &frames, count);
+                    single.add(only, phase % 3 == 0, frames[0], &frames, count);
+                }
+                if let Some((_, section)) = single.report().split_once("\n\n") {
+                    expected.push_str(section);
+                }
+            }
+            profile.add(usize::MAX, true, APP, &[APP], u64::MAX);
+            assert_eq!(
+                profile.report().split_once("\n\n").map(|(_, body)| body),
+                Some(expected.as_str()),
+                "thread count {thread_count}"
+            );
+        }
     }
 
     #[test]
