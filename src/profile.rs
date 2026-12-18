@@ -140,6 +140,16 @@ pub(crate) fn check_plain_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// A character of a thread or module name in folded text, where `;` separates frames and a line
+/// break ends the stack.
+fn folded_char(c: char) -> char {
+    match c {
+        ';' => ',',
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
 fn stack_hash(thread: usize, on_cpu: bool, leaf_pc: u64, frames: &[u64]) -> u64 {
     // FNV-1a over the words.
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -267,20 +277,22 @@ impl Profile {
 
     /// The folded text: `thread;root;...;leaf count` per distinct stack, sorted. Callers are
     /// function starts; the leaf is the exact address. Waiting samples carry `#wait` after
-    /// the thread name. Any flame graph tool that reads folded stacks takes it as is.
+    /// the thread name. A `;` in a thread or module name becomes `,` and a control character a
+    /// space. Any flame graph tool that reads folded stacks takes it as is.
     #[must_use]
     pub fn folded(&self) -> String {
         let mut lines: Vec<String> = self
             .stacks
             .iter()
             .map(|stack| {
-                let mut line = self.thread_label(stack);
+                let mut line: String = self.thread_label(stack).chars().map(folded_char).collect();
                 if stack.frames.is_empty() {
                     line.push_str(";(no-stack)");
                 }
                 for (depth, &frame) in stack.frames.iter().enumerate().rev() {
                     line.push(';');
-                    line.push_str(&self.label(if depth == 0 { stack.leaf_pc } else { frame }));
+                    let label = self.label(if depth == 0 { stack.leaf_pc } else { frame });
+                    line.extend(label.chars().map(folded_char));
                 }
                 format!("{line} {}", stack.count)
             })
@@ -517,6 +529,18 @@ mod tests {
         profile.add(worker, true, 0x1234_5678, &[0x1234_5678], 1);
         profile.add(worker, true, 0, &[], 1);
         profile
+    }
+
+    #[test]
+    fn separators_in_names_do_not_split_folded_lines() {
+        let mut profile = Profile::new("*", 100);
+        profile.set_modules(vec![module("a;b.dll", APP, 0x1000)]);
+        let thread = profile.thread_id("net;io\nworker");
+        profile.add(thread, false, APP + 0x10, &[APP], 2);
+        assert_eq!(profile.folded(), "net,io worker#wait;a,b.dll+0x10 2\n");
+        // The profile and the report keep the real name.
+        assert_eq!(profile.threads(), ["net;io\nworker"]);
+        assert!(profile.report().contains("=== thread \"net;io\\nworker\""));
     }
 
     #[test]
