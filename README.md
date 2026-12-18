@@ -4,7 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/mapsample)](https://docs.rs/mapsample)
 [![CI](https://github.com/peakoshi/mapsample/actions/workflows/ci.yml/badge.svg)](https://github.com/peakoshi/mapsample/actions/workflows/ci.yml)
 
-An in-process stack sampler for Windows x64, with a rolling stall recorder, processor placement readings, and an MSVC `/MAP` symbolizer that runs on any host.
+Capture the call stacks around a framerate hitch on Windows x64 without ETW, PDB files, or administrator rights. Includes a rolling stall recorder, Windows 11 processor placement readings, and a cross-platform MSVC `/MAP` symbolizer. Sampling shows where watched threads spent time around a stall rather than proving a single root cause on its own.
 
 - **Sampling.** One thread pauses the matching threads of your own process up to 2,000 times a second, copies their stacks, resumes them, and unwinds the copies with the x64 unwind data the images already carry, using its own unwinder in safe Rust. It needs no administrator rights, no ETW session, no PDB files and no debug help library. Each sample is on-CPU or waiting (`#wait`), judged from the thread's cycle counter.
 - **Stall recording.** The last seconds of samples are always kept in a ring. When a frame hitches or a watchdog fires, `Sampler::dump_recent` or a `DumpHandle` writes the window that led up to it. A request accepted before `Sampler::stop` is written before `stop` returns.
