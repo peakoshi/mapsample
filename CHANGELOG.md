@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 - 2026-12-19
 
 - Folded output replaces `;` in thread and module names with `,` and control characters with spaces, so such a name no longer splits its stack into extra frames or lines.
 
