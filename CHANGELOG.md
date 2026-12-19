@@ -8,7 +8,7 @@
 
 - Folded output replaces `;` in thread and module names with `,` and control characters with spaces, so such a name no longer splits its stack into extra frames or lines.
 
-## 0.1.1 - 2026-12-18
+## 0.1.1 - 2026-12-07
 
 - Group sampled stacks by thread before rendering reports.
 - Harden map symbolization and Windows sampling.
