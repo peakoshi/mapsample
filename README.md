@@ -67,6 +67,8 @@ mapsample symbolize samples.folded app.map --top 40
 
 This writes `samples.named.folded` (feed it to a flame graph tool) and `samples.flat.txt` (self and inclusive time per function) next to the folded file. `--module` names the module the map describes when it is not `<map stem>.exe`. Link with `/MAP` (in Rust, `-C link-arg=/MAP`) to get the map.
 
+Use the original filename with `--module`. Folded output replaces semicolons with commas and control characters with spaces. If two modules have the same name after those substitutions, the folded file cannot tell them apart.
+
 ## Platforms
 
 The library and the command build and run everywhere. Recording needs Windows on x86-64: elsewhere `Sampler::start` returns `Error::UnsupportedPlatform`, while profiles, rings, reports, `/MAP` parsing and symbolizing work as usual. Placement readings need `QueueUserAPC2`, which arrived in Windows 11; on older systems the placement section says why it is missing. Only one sampler runs per process.

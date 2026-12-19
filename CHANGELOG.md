@@ -1,8 +1,17 @@
 # Changelog
 
+## 0.1.3 - 2026-12-19
+
+- Match the module name in folded stacks even when its filename contains a semicolon. Both the map stem and an explicit `--module` use the same substitutions as the sampler.
+
 ## 0.1.2 - 2026-12-19
 
 - Folded output replaces `;` in thread and module names with `,` and control characters with spaces, so such a name no longer splits its stack into extra frames or lines.
+
+## 0.1.1 - 2026-12-18
+
+- Group sampled stacks by thread before rendering reports.
+- Harden map symbolization and Windows sampling.
 
 ## 0.1.0 - 2026-11-26
 

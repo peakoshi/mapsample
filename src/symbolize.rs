@@ -265,6 +265,9 @@ pub struct Symbolized {
 
 /// Name the frames of `module` in folded text `folded` from `map`; frames of other modules
 /// stay as they are. `top` rows are kept in each list of the flat report.
+///
+/// The module basename uses the same substitutions as folded output. Names such as
+/// `a;b.exe` and `a,b.exe` are indistinguishable in that format.
 #[must_use]
 pub fn symbolize(folded: &str, map: &SymbolMap, module: &str, top: usize) -> Symbolized {
     // Per thread label: samples, self counts, inclusive counts.
@@ -277,7 +280,10 @@ pub fn symbolize(folded: &str, map: &SymbolMap, module: &str, top: usize) -> Sym
     let mut merged: BTreeMap<String, u64> = BTreeMap::new();
     let mut threads: BTreeMap<String, Thread> = BTreeMap::new();
     let mut result = Symbolized::default();
-    let module = module_basename(module);
+    let module: String = module_basename(module)
+        .chars()
+        .map(crate::profile::folded_char)
+        .collect();
     for line in folded.lines().filter(|line| !line.trim().is_empty()) {
         let Some((stack, count)) = split_line(line) else {
             result.skipped_lines += 1;
@@ -289,7 +295,7 @@ pub fn symbolize(folded: &str, map: &SymbolMap, module: &str, top: usize) -> Sym
         };
         let mut names = Vec::new();
         for frame in frames {
-            let offset = module_offset(frame, module);
+            let offset = module_offset(frame, &module);
             if offset.is_some() {
                 result.in_module = result.in_module.saturating_add(count);
             }
@@ -530,6 +536,23 @@ mod tests {
             "?process@Worker@@QEAAXXZ"
         );
         assert_eq!(demangle(""), "");
+    }
+
+    #[test]
+    fn symbolizer_matches_the_folded_basename() {
+        let map = parse_map(MAP).unwrap();
+        let folded = "worker;a,b.exe+0x1000;other.exe+0x1000 2\n";
+        for module in [r"C:\with;separator\A;B.exe", "a,b.exe"] {
+            let result = symbolize(folded, &map, module, 10);
+            assert_eq!((result.named, result.in_module), (2, 2));
+            assert_eq!(
+                result.folded,
+                "worker;app::render::draw;other.exe+0x1000 2\n"
+            );
+        }
+        let unrelated = symbolize(folded, &map, "ab.exe", 10);
+        assert_eq!((unrelated.named, unrelated.in_module), (0, 0));
+        assert_eq!(unrelated.folded, folded);
     }
 
     #[test]

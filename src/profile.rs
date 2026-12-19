@@ -142,7 +142,7 @@ pub(crate) fn check_plain_name(name: &str) -> Result<(), String> {
 
 /// A character of a thread or module name in folded text, where `;` separates frames and a line
 /// break ends the stack.
-fn folded_char(c: char) -> char {
+pub(crate) fn folded_char(c: char) -> char {
     match c {
         ';' => ',',
         c if c.is_control() => ' ',
